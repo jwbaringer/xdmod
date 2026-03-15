@@ -43,6 +43,7 @@ class Lsf extends Shredder
         'start_time',
         'event_time',
         'num_processors',
+        'gpu_count',
         'num_ex_hosts',
         'exit_status',
         'exit_info',
@@ -157,19 +158,8 @@ class Lsf extends Shredder
         'last_resize_time',
         'rsv_id_2',
         'job_description',
-
-        // Assuming this field will be zero.
-        'submit_ext_num',
-
-        'options3',
-        'bsub_w',
-
-        // Assuming this field will be zero.
-        'num_host_rusage',
-
-        'effective_res_req',
-        'total_provisional_time',
-        'run_time',
+        // LSF 10: everything after job_description is handled explicitly in
+        // parseLine() due to variable-length sections.
     );
 
     /**
@@ -198,6 +188,7 @@ class Lsf extends Shredder
         'wait_time'       => 'GREATEST(CAST(start_time AS SIGNED) - CAST(submit_time AS SIGNED), 0)',
         'node_count'      => 'num_ex_hosts',
         'cpu_count'       => 'num_processors',
+        'gpu_count'       => 'gpu_count',
         'node_list'       => 'node_list',
 
         // Both the exit code and exit state are integers in LSF
@@ -266,6 +257,43 @@ class Lsf extends Shredder
 
         $job = $this->parseLine($line);
 
+        // ---------------------------------------------------------
+        // START: SU Patch (2GB/Core)
+        // ---------------------------------------------------------
+        $bytesPerCore = 2147483648;
+
+        $maxRssBytes = 0;
+        if (isset($job['ru_maxrss']) && is_numeric($job['ru_maxrss'])) {
+            // LSF stores ru_maxrss in KB.
+            $maxRssBytes = floatval($job['ru_maxrss']) * 1024;
+        }
+
+        if ($bytesPerCore > 0 && $maxRssBytes > 0) {
+            $memEquivalentCores = ceil($maxRssBytes / $bytesPerCore);
+
+            if ($memEquivalentCores > $job['num_processors']) {
+                $this->logger->info(array(
+                    'message'                => 'num_processors adjusted by SU patch (2GB/Core)',
+                    'job_id'                 => $job['job_id'],
+                    'idx'                    => $job['idx'],
+                    'user_name'              => $job['user_name'],
+                    'queue'                  => $job['queue'],
+                    'submit_time'            => $job['submit_time'],
+                    'start_time'             => $job['start_time'],
+                    'ru_maxrss_kb'           => $job['ru_maxrss'],
+                    'max_rss_gb'             => round($maxRssBytes / 1073741824, 3),
+                    'num_processors_orig'    => $job['num_processors'],
+                    'num_processors_new'     => $memEquivalentCores,
+                ));
+                $job['num_processors'] = $memEquivalentCores;
+            }
+        }
+        // ---------------------------------------------------------
+        // END: SU Patch (2GB/Core)
+        // ---------------------------------------------------------
+
+        $job['gpu_count'] = $this->extractGpuCount($job);
+
         // The command may use a non-UTF-8 encoding.  Therefore it can't be
         // included in the array passed to json_encode.  The command isn't
         // currently stored in the database so it doesn't need to be converted.
@@ -312,6 +340,51 @@ class Lsf extends Shredder
     }
 
     /**
+     * Extract an integer GPU count from LSF 10 JOB_FINISH fields.
+     *
+     * We prefer the effective GPU request (EFFECTIVE_GPU_REQ) if present, and
+     * fall back to parsing ngpus_physical/ngpus from res_req / effective_res_req.
+     *
+     * @param array $job Parsed job fields.
+     *
+     * @return int
+     */
+    protected function extractGpuCount(array $job)
+    {
+        $candidates = array();
+
+        foreach (array('effective_res_req', 'res_req') as $k) {
+            if (isset($job[$k]) && is_string($job[$k]) && $job[$k] !== '') {
+                $candidates[] = $job[$k];
+            }
+        }
+
+        if (isset($job['finish_kvp']) && is_array($job['finish_kvp'])) {
+            foreach ($job['finish_kvp'] as $v) {
+                if (is_string($v) && $v !== '') {
+                    $candidates[] = $v;
+                }
+            }
+        }
+
+        $haystack = implode(' ', $candidates);
+
+        if (preg_match('/EFFECTIVE_GPU_REQ:[^\\s,]*\\bnum=([0-9]+)/', $haystack, $m)) {
+            return (int)$m[1];
+        }
+
+        if (preg_match('/\\bngpus_physical\\s*=\\s*([0-9]+(?:\\.[0-9]+)?)/', $haystack, $m)) {
+            return (int)ceil((float)$m[1]);
+        }
+
+        if (preg_match('/\\bngpus\\s*=\\s*([0-9]+(?:\\.[0-9]+)?)/', $haystack, $m)) {
+            return (int)ceil((float)$m[1]);
+        }
+
+        return 0;
+    }
+
+    /**
      * Parse a line from lsb.acct
      *
      * @param string $line A single line from lsb.acct.
@@ -329,38 +402,20 @@ class Lsf extends Shredder
 
         $job = array();
 
-        $fieldIdx = 0;
+        $fieldIdx     = 0;
         $fieldNameIdx = 0;
 
-        // Map numeric $fields array into a associative array.
-        while ($fieldIdx < $fieldCount) {
+        // --- Phase 1: consume all fixed+simple-variable fields in $fieldNames ---
+        while ($fieldNameIdx < static::$fieldCount) {
             $fieldName       = static::$fieldNames[$fieldNameIdx];
             $job[$fieldName] = $fields[$fieldIdx];
 
-            if ($fieldNameIdx == static::$fieldCount - 1) {
-                if ($fieldIdx + 1 < $fieldCount) {
-                    $extraFields = array_slice($fields, $fieldIdx + 1);
-                    $msg = 'Extra fields: ' .  json_encode($extraFields);
-                    $this->logger->debug($msg);
-
-                    foreach ($extraFields as $key => $value) {
-                        $job['unknown' . ($key + 1)] = $value;
-                    }
-                }
-
-                break;
-            }
-
-            // These entries indicate that the next "num" fields are
-            // all part of the next field
+            // num_asked_hosts and num_ex_hosts are followed by N host names.
             if (
-                   $fieldName == 'num_asked_hosts'
+                $fieldName == 'num_asked_hosts'
                 || $fieldName == 'num_ex_hosts'
             ) {
-
-                // Determine the last index to include in the array.
-                $maxIdx = $fieldIdx + $fields[$fieldIdx];
-
+                $maxIdx     = $fieldIdx + (int)$fields[$fieldIdx];
                 $fieldArray = array();
 
                 while ($fieldIdx < $maxIdx) {
@@ -377,6 +432,139 @@ class Lsf extends Shredder
             $fieldNameIdx++;
         }
 
+        $majorVersion = 0;
+        if (isset($job['version_number'])) {
+            $majorVersion = (int)floor((float)$job['version_number']);
+        }
+
+        // --- Phase 2: LSF 10 variable-length sections (sequential parsing) ---
+        // Older accounting versions may not include these sections; for those,
+        // we keep any remaining fields as unknownN for debugging.
+        $isLsf10 = ($majorVersion >= 10 && isset($fields[$fieldIdx]));
+        if (!$isLsf10) {
+            if ($fieldIdx < $fieldCount) {
+                $extraFields = array_slice($fields, $fieldIdx);
+                $this->logger->debug('Extra fields (non-LSF10): ' . json_encode($extraFields));
+                foreach ($extraFields as $i => $value) {
+                    $job['unknown' . ($i + 1)] = $value;
+                }
+            }
+            $job['finish_kvp'] = array();
+        } else {
+            // submit_ext: count + N tag-value pairs
+            $submitExtCount  = (int)$fields[$fieldIdx++];
+            $submitExtFields = array();
+            for ($i = 0; $i < $submitExtCount; $i++) {
+                $tag                   = $fields[$fieldIdx++];
+                $submitExtFields[$tag] = $fields[$fieldIdx++];
+            }
+            $job['submit_ext'] = $submitExtFields;
+
+            // num_host_rusage + N entries (hostname, mem, swap, utime, stime, io)
+            $numHostRusage = (int)$fields[$fieldIdx++];
+            $hostRusages   = array();
+            for ($i = 0; $i < $numHostRusage; $i++) {
+                $hostRusages[] = array(
+                    'hostname' => $fields[$fieldIdx++],
+                    'mem'      => $fields[$fieldIdx++],
+                    'swap'     => $fields[$fieldIdx++],
+                    'utime'    => $fields[$fieldIdx++],
+                    'stime'    => $fields[$fieldIdx++],
+                    'io'       => $fields[$fieldIdx++],
+                );
+            }
+            $job['host_rusage'] = $hostRusages;
+
+            // Fixed post-rusage fields (LSF 10 order)
+            foreach (array(
+                'options3', 'run_limit', 'avg_mem', 'effective_res_req',
+                'src_cluster', 'src_job_id', 'dst_cluster', 'dst_job_id',
+                'forward_time', 'flow_id', 'ac_job_wait_time',
+                'total_provision_time', 'outdir', 'run_time', 'subcwd',
+            ) as $name) {
+                $job[$name] = isset($fields[$fieldIdx]) ? $fields[$fieldIdx++] : null;
+            }
+
+            // num_network + N network allocs (network_id, num_window) + affinity
+            $numNetwork = (int)$fields[$fieldIdx++];
+            $networks   = array();
+            for ($i = 0; $i < $numNetwork; $i++) {
+                $networks[] = array(
+                    'network_id' => $fields[$fieldIdx++],
+                    'num_window' => $fields[$fieldIdx++],
+                );
+            }
+            $job['networks'] = $networks;
+            $job['affinity'] = isset($fields[$fieldIdx]) ? $fields[$fieldIdx++] : null;
+
+            // Performance counters
+            foreach (array('serial_job_energy', 'cpi', 'gips', 'gbs', 'gflops') as $name) {
+                $job[$name] = isset($fields[$fieldIdx]) ? $fields[$fieldIdx++] : null;
+            }
+
+            // num_alloc_slots + N slot host names
+            $numAllocSlots = (int)$fields[$fieldIdx++];
+            $allocSlots    = array();
+            for ($i = 0; $i < $numAllocSlots; $i++) {
+                $allocSlots[] = $fields[$fieldIdx++];
+            }
+            $job['alloc_slots'] = $allocSlots;
+
+            // Pending time, index ranges, requeue
+            $job['ineligible_pend_time'] = isset($fields[$fieldIdx]) ? $fields[$fieldIdx++] : null;
+            $indexRangeCnt = (int)$fields[$fieldIdx++];
+            $ranges        = array();
+            for ($i = 0; $i < $indexRangeCnt; $i++) {
+                $ranges[] = array(
+                    'start' => $fields[$fieldIdx++],
+                    'end'   => $fields[$fieldIdx++],
+                    'step'  => $fields[$fieldIdx++],
+                );
+            }
+            $job['index_ranges'] = $ranges;
+            $job['requeue_time'] = isset($fields[$fieldIdx]) ? $fields[$fieldIdx++] : null;
+
+            // GPU rusage: count + per-host entries (hostname, numKVP, key-value pairs)
+            $numGpuRusages = (int)$fields[$fieldIdx++];
+            $gpuRusages    = array();
+            for ($i = 0; $i < $numGpuRusages; $i++) {
+                $hostname = $fields[$fieldIdx++];
+                $numKvp   = (int)$fields[$fieldIdx++];
+                $kvp      = array();
+                for ($j = 0; $j < $numKvp; $j++) {
+                    $k       = $fields[$fieldIdx++];
+                    $kvp[$k] = $fields[$fieldIdx++];
+                }
+                $gpuRusages[] = array('hostname' => $hostname, 'kvp' => $kvp);
+            }
+            $job['gpu_rusages'] = $gpuRusages;
+
+            // Storage info
+            $storageInfoC = (int)$fields[$fieldIdx++];
+            $storageInfo  = array();
+            for ($i = 0; $i < $storageInfoC; $i++) {
+                $storageInfo[] = $fields[$fieldIdx++];
+            }
+            $job['storage_info'] = $storageInfo;
+
+            // finishKVP: count + N key-value pairs
+            $finishKvpCount = (int)$fields[$fieldIdx++];
+            $finishKvp      = array();
+            for ($i = 0; $i < $finishKvpCount; $i++) {
+                $k             = $fields[$fieldIdx++];
+                $finishKvp[$k] = $fields[$fieldIdx++];
+            }
+            $job['finish_kvp'] = $finishKvp;
+
+            // Scheduling overhead (final field)
+            $job['scheduling_overhead'] = isset($fields[$fieldIdx]) ? $fields[$fieldIdx++] : null;
+
+            // Warn if unexpected fields remain
+            if ($fieldIdx < $fieldCount) {
+                $extra = array_slice($fields, $fieldIdx);
+                $this->logger->debug('Unexpected trailing fields: ' . json_encode($extra));
+            }
+        }
         // Remove slots from formatted host name.
         // e.g. "16*exampleHost" is replaced with "exampleHost".
         $job['exec_hosts'] = array_map(
@@ -423,4 +611,3 @@ class Lsf extends Shredder
         $this->db->insert($sql, array_values($columnValues));
     }
 }
-

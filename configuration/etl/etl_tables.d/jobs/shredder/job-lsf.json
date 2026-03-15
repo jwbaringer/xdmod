@@ -67,6 +67,12 @@
                 "nullable": false
             },
             {
+                "name": "gpu_count",
+                "type": "int(10) unsigned",
+                "nullable": false,
+                "default": 0
+            },
+            {
                 "name": "num_ex_hosts",
                 "type": "int(10) unsigned",
                 "nullable": false
